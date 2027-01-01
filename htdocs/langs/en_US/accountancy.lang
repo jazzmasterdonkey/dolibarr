@@ -198,6 +198,10 @@ ACCOUNTING_ACCOUNT_SUSPENSE=Account (from the Chart Of Account) to be used as th
 ACCOUNTING_ACCOUNT_DISCOUNT_GRANTED=Account (from the Chart Of Account) to be used as the account for accounting discounts granted
 ACCOUNTING_ACCOUNT_DISCOUNT_RECEIVED=Account (from the Chart Of Account) to be used as the account for accounting discounts received
 DiscountGranted=Discount granted
+ACCOUNTING_ACCOUNT_BAD_DEBT=Account (from the Chart Of Account) to be used as the account for losses on customer invoices closed or abandoned with the reason "Bad customer" (empty = these losses are not transferred in accountancy)
+ACCOUNTING_ACCOUNT_BAD_DEBT_VAT=Account (from the Chart Of Account) to be used as the account for the VAT to recover on bad debts (empty = the VAT is included in the loss)
+BadDebt=Bad debt
+BadDebts=Bad debts
 DiscountReceived=Discount received
 ACCOUNTING_ACCOUNT_CUSTOMER_DEFAULT_SUBLEDGER=Default customer subledger account
 ACCOUNTING_ACCOUNT_CUSTOMER_DEFAULT_SUBLEDGER_Desc=Used when the customer thirdparty has no subledger account. Leave empty to keep the historical behaviour (general account repeated as subledger account).

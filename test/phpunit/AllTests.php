@@ -487,6 +487,9 @@ class AllTests
 		require_once dirname(__FILE__).'/AccountingAccountTest.php';
 		$suite->addTestSuite('AccountingAccountTest');
 
+		require_once dirname(__FILE__).'/AccountingJournalTest.php';
+		$suite->addTestSuite('AccountingJournalTest');
+
 		require_once dirname(__FILE__).'/LetteringTest.php';
 		$suite->addTestSuite('LetteringTest');
 

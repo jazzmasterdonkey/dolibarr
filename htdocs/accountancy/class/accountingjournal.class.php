@@ -401,6 +401,12 @@ class AccountingJournal extends CommonObject
 							$data = array_merge($data, $tmp);
 						}
 					}
+					if (isModEnabled('invoice') && !in_array(getDolGlobalString('ACCOUNTING_ACCOUNT_BAD_DEBT'), array('', '-1'))) {
+						$tmp = $this->getBadDebtCustomer($user, $type, $date_start, $date_end, $in_bookkeeping);
+						if (is_array($tmp)) {
+							$data = array_merge($data, $tmp);
+						}
+					}
 					break;
 					//              case 2: // Sells Journal
 					//              case 3: // Purchases Journal
@@ -1370,6 +1376,173 @@ class AccountingJournal extends CommonObject
 
 			$journal_data[(int) $invoicesupplier_static->id] = $element;
 		}
+
+		return $journal_data;
+	}
+
+	/**
+	 *  Get customer bad debt data for various journal: remaining amount of the invoices closed or abandoned because of a bad customer
+	 *
+	 * @param	User						$user				User who get infos
+	 * @param	'view'|'bookkeeping'|'csv'	$type				Type data returned ('view', 'bookkeeping', 'csv')
+	 * @param	?int						$date_start			Filter 'start date'
+	 * @param	?int						$date_end			Filter 'end date'
+	 * @param	'already'|'notyet'			$in_bookkeeping		Filter 'in bookkeeping' ('already', 'notyet')
+	 * @return	int<-1,-1>|array<int,array{ref:string,error:string,blocks:array<array<array<int|string,mixed>>>}>	Return integer <0 if KO, array
+	 */
+	public function getBadDebtCustomer(User $user, $type = 'view', $date_start = null, $date_end = null, $in_bookkeeping = 'notyet')
+	{
+		global $conf, $langs, $hookmanager;
+
+		require_once DOL_DOCUMENT_ROOT.'/accountancy/class/bookkeeping.class.php';
+		require_once DOL_DOCUMENT_ROOT.'/compta/facture/class/facture.class.php';
+		require_once DOL_DOCUMENT_ROOT.'/societe/class/societe.class.php';
+		require_once DOL_DOCUMENT_ROOT.'/core/lib/accounting.lib.php';
+
+		$langs->loadLangs(array('accountancy', 'bills', 'companies'));
+
+		$sql = "SELECT f.rowid, f.datef, f.date_closing";
+		$sql .= " FROM ".$this->db->prefix()."facture as f";
+		$sql .= " WHERE f.entity IN (".getEntity('invoice', 0).")"; // We don't share object for accountancy, we use source object sharing
+		$sql .= " AND f.fk_statut IN (".Facture::STATUS_CLOSED.", ".Facture::STATUS_ABANDONED.")";
+		$sql .= " AND f.close_code = '".$this->db->escape(Facture::CLOSECODE_BADDEBT)."'";
+		$sql .= " AND f.type <> ".Facture::TYPE_CREDIT_NOTE;
+		if (getDolGlobalString('FACTURE_DEPOSITS_ARE_JUST_PAYMENTS')) {	// Non common setup
+			$sql .= " AND f.type <> ".Facture::TYPE_DEPOSIT;
+		}
+		// Add SQL restrictions from hooks (context accountingjournaldao), same parameters as for the discounts
+		$hookmanager->initHooks(array('accountingjournaldao'));
+		$parameters = array('invoicealias' => 'f', 'issupplier' => 0, 'datefield' => 'datef');
+		$reshook = $hookmanager->executeHooks('printFieldListWhere', $parameters, $this); // Note that $action and $object may have been modified by some hooks
+		$sql .= $hookmanager->resPrint;
+		if ($date_start && $date_end) {
+			$sql .= " AND f.date_closing >= '".$this->db->idate($date_start)."' AND f.date_closing <= '".$this->db->idate($date_end)."'";
+		}
+		if (getDolGlobalString('ACCOUNTING_DATE_START_BINDING')) {
+			$sql .= " AND f.date_closing >= '".$this->db->idate(getDolGlobalInt('ACCOUNTING_DATE_START_BINDING'))."'";
+		}
+		if ($in_bookkeeping == 'already' || $in_bookkeeping == 'notyet') {
+			$sql .= " AND ".($in_bookkeeping == 'notyet' ? "NOT " : "")."EXISTS (SELECT 1 FROM ".$this->db->prefix()."accounting_bookkeeping as ab";
+			$sql .= " WHERE ab.doc_type = 'customer_invoice' AND ab.fk_doc = f.rowid AND ab.code_journal = '".$this->db->escape($this->code)."')";
+		}
+		$sql .= " ORDER BY f.date_closing, f.rowid";
+
+		dol_syslog(__METHOD__, LOG_DEBUG);
+		$resql = $this->db->query($sql);
+		if (!$resql) {
+			$this->errors[] = $this->db->lasterror();
+			return -1;
+		}
+
+		$account_loss = getDolGlobalString('ACCOUNTING_ACCOUNT_BAD_DEBT');
+		$account_vat = getDolGlobalString('ACCOUNTING_ACCOUNT_BAD_DEBT_VAT');
+		if ($account_vat == '-1') {
+			$account_vat = '';	// VAT is included in the loss
+		}
+		$now = dol_now();
+		$bookkeeping = new BookKeeping($this->db);
+
+		$journal_data = array();
+		while ($obj = $this->db->fetch_object($resql)) {
+			$invoice = new Facture($this->db);
+			if ($invoice->fetch((int) $obj->rowid) <= 0 || $invoice->fetch_thirdparty() <= 0) {
+				continue;
+			}
+			$amount = (float) price2num($invoice->total_ttc - $invoice->getSommePaiement() - $invoice->getSumCreditNotesUsed() - $invoice->getSumDepositsUsed(), 'MT');
+			if ($amount <= 0) {
+				continue;
+			}
+
+			$customer = $invoice->thirdparty;
+			$account_customer = $customer->accountancy_code_customer_general;
+			if (empty($account_customer) || $account_customer == '-1') {
+				$account_customer = getDolGlobalString('ACCOUNTING_ACCOUNT_CUSTOMER');
+			}
+			$subledger_customer = getSubledgerAccountWithDefault((string) $customer->code_compta_client, 'customer');
+			$label = $bookkeeping->accountingLabelForOperation((string) $customer->name, $invoice->ref, $langs->transnoentitiesnoconv('BadDebt'));
+
+			// VAT to recover for each rate, in proportion of the unpaid part of the invoice
+			$vat_by_rate = array();
+			if ($account_vat !== '' && $invoice->total_ttc > 0) {
+				foreach ($invoice->lines as $line) {
+					$rate = vatrate((string) $line->tva_tx);
+					$vat_by_rate[$rate] = (isset($vat_by_rate[$rate]) ? $vat_by_rate[$rate] : 0) + (float) $line->total_tva * $amount / $invoice->total_ttc;
+				}
+			}
+
+			// Lines of the entry: account, subledger account, label, debit, credit
+			$entries = array();
+			$loss = $amount;
+			foreach ($vat_by_rate as $rate => $vat) {
+				$vat = (float) price2num($vat, 'MT');
+				if ($vat != 0) {
+					$loss = (float) price2num($loss - $vat, 'MT');
+					$entries[] = array($account_vat, '', $label.' - '.$langs->transnoentitiesnoconv('VAT').' ('.$rate.'%)', max($vat, 0), max(-$vat, 0));
+				}
+			}
+			array_unshift($entries, array($account_loss, '', $label, $loss, 0));
+			$entries[] = array($account_customer, $subledger_customer, $label.' - '.$langs->transnoentitiesnoconv('Customer'), 0, $amount);
+
+			$docdate = $this->db->jdate(!empty($obj->date_closing) ? $obj->date_closing : $obj->datef);
+			$lines = array();
+			foreach ($entries as $entry) {
+				list($account, $subledger, $label_operation, $debit, $credit) = $entry;
+				if ($type == 'bookkeeping') {
+					$account_infos = $this->getAccountingAccountInfos($account);
+					$lines[] = array(
+						'doc_date' => $docdate,
+						'date_lim_reglement' => '',
+						'doc_ref' => $invoice->ref,
+						'date_creation' => $now,
+						'doc_type' => 'customer_invoice',
+						'fk_doc' => $invoice->id,
+						'fk_docdet' => 0,
+						'thirdparty_code' => $customer->code_client,
+						'subledger_account' => $subledger,
+						'subledger_label' => $subledger !== '' ? $customer->name : '',
+						'numero_compte' => $account,
+						'label_compte' => $account_infos['label'],
+						'label_operation' => $label_operation,
+						'montant' => $debit + $credit,
+						'sens' => $debit > 0 ? 'D' : 'C',
+						'debit' => $debit,
+						'credit' => $credit,
+						'code_journal' => $this->code,
+						'journal_label' => $langs->transnoentities($this->label),
+						'piece_num' => '',
+						'import_key' => '',
+						'fk_user_author' => $user->id,
+						'entity' => $conf->entity,
+					);
+				} elseif ($type == 'csv') {
+					$lines[] = array(
+						dol_print_date($docdate, 'day'),
+						$invoice->ref,
+						length_accountg($account),
+						$label_operation,
+						$debit ? price($debit) : '',
+						$credit ? price($credit) : '',
+					);
+				} else {
+					$lines[] = array(
+						'date' => dol_print_date($docdate, 'day'),
+						'piece' => $invoice->getNomUrl(1, 'withlabel'),
+						'account_accounting' => length_accountg($account),
+						'subledger_account' => length_accounta($subledger),
+						'label_operation' => $label_operation,
+						'debit' => $debit ? price($debit) : '',
+						'credit' => $credit ? price($credit) : '',
+					);
+				}
+			}
+
+			$journal_data[$invoice->id] = array(
+				'ref' => dol_trunc($invoice->ref, 16, 'right', 'UTF-8', 1),
+				'error' => '',
+				'blocks' => array($lines),
+			);
+		}
+		$this->db->free($resql);
 
 		return $journal_data;
 	}

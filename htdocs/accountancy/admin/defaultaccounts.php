@@ -152,6 +152,11 @@ if (isModEnabled('invoice') || isModEnabled('supplier_invoice')) {
 	$list_account[] = 'ACCOUNTING_ACCOUNT_DISCOUNT_GRANTED';
 	$list_account[] = 'ACCOUNTING_ACCOUNT_DISCOUNT_RECEIVED';
 }
+if (isModEnabled('invoice')) {
+	$list_account[] = '---BadDebts---';
+	$list_account[] = 'ACCOUNTING_ACCOUNT_BAD_DEBT';
+	$list_account[] = 'ACCOUNTING_ACCOUNT_BAD_DEBT_VAT';
+}
 if (isModEnabled('societe')) {
 	$list_account[] = '---Deposits---';
 }
